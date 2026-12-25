@@ -112,6 +112,8 @@ where
     ) -> (HashMap<usize, Vec<usize>>, Vec<usize>, Vec<A>) {
         if input.is_empty() {
             return (HashMap::new(), Vec::new(), Vec::new());
+        } else if input.nrows() == 1 {
+            return (HashMap::new(), vec![0], vec![A::zero()]);
         }
         let input = input.as_standard_layout();
         let db = BallTree::new(input.view(), self.metric.clone()).expect("non-empty array");
@@ -523,6 +525,34 @@ mod test {
             noise.len(),
             data.nrows() - clusters.values().fold(0, |acc, v| acc + v.len())
         );
+    }
+
+    #[test]
+    fn small_input() {
+        use ndarray::{array, s};
+        use petal_neighbors::distance::Euclidean;
+
+        use crate::Fit;
+
+        let all = array![[0.0, 1.0, 2.0], [10.0, 11.0, 12.0], [20.0, 21.0, 22.0]];
+        for boruvka in [false, true] {
+            for n in 1..=all.nrows() {
+                let data = all.slice(s![..n, ..]);
+                let mut hdbscan = super::HDbscan {
+                    alpha: 1.,
+                    min_samples: 2,
+                    min_cluster_size: 2,
+                    metric: Euclidean::default(),
+                    boruvka,
+                };
+                let (clusters, noise, scores) = hdbscan.fit(&data, None);
+                let mut points: Vec<usize> = clusters.values().flatten().copied().collect();
+                points.extend(&noise);
+                points.sort_unstable();
+                assert_eq!(points, (0..n).collect::<Vec<_>>());
+                assert_eq!(scores.len(), n);
+            }
+        }
     }
 
     #[test]
