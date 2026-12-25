@@ -113,12 +113,8 @@ where
         if input.is_empty() {
             return (HashMap::new(), Vec::new(), Vec::new());
         }
-        if input.nrows() < 2 {
-            return (
-                HashMap::new(),
-                (0..input.nrows()).collect(),
-                vec![A::zero(); input.nrows()],
-            );
+        if input.nrows() == 1 {
+            return (HashMap::new(), vec![0], vec![A::zero()]);
         }
         let input = input.as_standard_layout();
         let db = BallTree::new(input.view(), self.metric.clone()).expect("non-empty array");
