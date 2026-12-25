@@ -112,8 +112,7 @@ where
     ) -> (HashMap<usize, Vec<usize>>, Vec<usize>, Vec<A>) {
         if input.is_empty() {
             return (HashMap::new(), Vec::new(), Vec::new());
-        }
-        if input.nrows() == 1 {
+        } else if input.nrows() == 1 {
             return (HashMap::new(), vec![0], vec![A::zero()]);
         }
         let input = input.as_standard_layout();
