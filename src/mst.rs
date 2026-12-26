@@ -11,10 +11,29 @@ use rayon::prelude::*;
 
 use crate::union_find::TreeUnionFind;
 
+#[inline]
+fn mreach_from_rdist<A: FloatCore, M: Metric<A> + ?Sized>(
+    metric: &M,
+    rdist: A,
+    core_max: A,
+    core_max_rdist: A,
+) -> (A, A) {
+    if core_max_rdist.is_finite() && rdist < core_max_rdist {
+        (core_max, core_max_rdist)
+    } else {
+        let d = metric.rdistance_to_distance(rdist);
+        if core_max >= d {
+            (core_max, core_max_rdist)
+        } else {
+            (d, rdist)
+        }
+    }
+}
+
 #[allow(clippy::needless_pass_by_value)] // Silences clippy warning. TODO: Update the parameter type to [`ArrayRef`](https://docs.rs/ndarray/latest/ndarray/struct.ArrayRef.html).
-pub fn mst_linkage<A: FloatCore>(
+pub fn mst_linkage<A: FloatCore, M: Metric<A> + ?Sized>(
     input: ArrayView2<A>,
-    metric: &dyn Metric<A>,
+    metric: &M,
     core_distances: ArrayView1<A>,
     alpha: A,
 ) -> Array1<(usize, usize, A)> {
@@ -37,64 +56,91 @@ pub fn mst_linkage<A: FloatCore>(
     }
 
     let mut mst = Array1::<(usize, usize, A)>::uninit(nrows - 1);
-    let mut in_tree: Vec<bool> = vec![false; nrows];
+    let mut unvisited: Vec<usize> = (1..nrows).collect();
     let mut cur = 0;
     // edge uv: shortest_edges[v] = (mreachability_as_||uv||, u)
-    // shortest as in shortest edges to v among  all nodes currently in tree
-    let mut shortest_edges: Vec<(A, usize)> = vec![(A::max_value(), 1); nrows];
+    // shortest as in shortest edges to v among all nodes currently in tree
+    let max_val = A::max_value();
+    let zero = A::zero();
+    let mut shortest_edges: Vec<(A, usize)> = vec![(max_val, 1); nrows];
+    let scale_by_alpha = alpha != A::one();
+    let core_rdist: Vec<A> = if scale_by_alpha {
+        Vec::new()
+    } else {
+        core_distances
+            .iter()
+            .map(|&d| metric.distance_to_rdistance(d))
+            .collect()
+    };
+    let mut shortest_rdist: Vec<A> = if scale_by_alpha {
+        Vec::new()
+    } else {
+        vec![max_val; nrows]
+    };
 
     for i in 0..nrows - 1 {
-        // Add `cur` to tree
-        in_tree[cur] = true;
         let core_cur = core_distances[cur];
+        let core_cur_rdist = if scale_by_alpha {
+            zero
+        } else {
+            core_rdist[cur]
+        };
+        let row_cur = input.row(cur);
 
         // next edge to add to tree
         let mut source: usize = 0;
         let mut next: usize = 0;
-        let mut distance = A::max_value();
+        let mut next_pos: Option<usize> = None;
+        let mut distance = max_val;
 
-        for j in 0..nrows {
-            if in_tree[j] {
-                // skip if j is already in the tree
-                continue;
-            }
-
+        for (pos, &j) in unvisited.iter().enumerate() {
             let right = shortest_edges[j];
-            let mut left = (metric.distance(&input.row(cur), &input.row(j)), cur);
-
-            if alpha != A::from(1).expect("conversion failure") {
-                left.0 = left.0 / alpha;
-            } // convert distance matrix to `distance_metric / alpha` ?
-
             let core_j = core_distances[j];
+            let core_max = if core_j > core_cur { core_j } else { core_cur };
 
-            // right < MReachability_cur_j
-            if (right.0 < core_cur || right.0 < left.0 || right.0 < core_j) && right.0 < distance {
-                next = j;
-                distance = right.0;
-                source = right.1;
-            }
-
-            let tmp = if core_j > core_cur { core_j } else { core_cur };
-            if tmp > left.0 {
-                left.0 = tmp;
-            }
-
-            if left.0 < right.0 {
-                shortest_edges[j] = left;
-                if left.0 < distance {
-                    distance = left.0;
-                    source = left.1;
-                    next = j;
+            // mreach(cur, j) >= max(core_cur, core_j), so if core_max >= right.0,
+            // edge (cur, j) cannot improve shortest_edges[j].
+            let mut best = right;
+            if core_max < right.0 {
+                if scale_by_alpha {
+                    let d = metric.distance(&row_cur, &input.row(j)) / alpha;
+                    let mreach = if core_max > d { core_max } else { d };
+                    if mreach < right.0 {
+                        best = (mreach, cur);
+                        shortest_edges[j] = best;
+                    }
+                } else {
+                    let rdist = metric.rdistance(&row_cur, &input.row(j));
+                    let right_rdist = shortest_rdist[j];
+                    if !(right.0 < max_val && right_rdist > zero && rdist > right_rdist) {
+                        let core_max_rdist = if core_j > core_cur {
+                            core_rdist[j]
+                        } else {
+                            core_cur_rdist
+                        };
+                        let (mreach, mreach_rdist) =
+                            mreach_from_rdist(metric, rdist, core_max, core_max_rdist);
+                        if mreach < right.0 {
+                            best = (mreach, cur);
+                            shortest_edges[j] = best;
+                            shortest_rdist[j] = mreach_rdist;
+                        }
+                    }
                 }
-            } else if right.0 < distance {
-                distance = right.0;
-                source = right.1;
+            }
+
+            if best.0 < distance {
+                distance = best.0;
+                source = best.1;
                 next = j;
+                next_pos = Some(pos);
             }
         }
 
         mst[i] = MaybeUninit::new((source, next, distance)); // check MaybeUninit usage!
+        if let Some(pos) = next_pos {
+            unvisited.remove(pos);
+        }
         cur = next;
     }
 
@@ -713,5 +759,95 @@ mod test {
             (weight_boruvka - weight_prim).abs() < 1e-10,
             "MST weights differ: Boruvka={weight_boruvka}, Prim={weight_prim}"
         );
+    }
+
+    #[test]
+    fn mst_linkage_matches_naive_reference() {
+        use ndarray::{Array1, Array2, ArrayView1, ArrayView2};
+        use petal_neighbors::distance::{Euclidean, Metric};
+
+        fn naive_mst_linkage(
+            input: &ArrayView2<f64>,
+            metric: &dyn Metric<f64>,
+            core_distances: &ArrayView1<f64>,
+            alpha: f64,
+        ) -> Array1<(usize, usize, f64)> {
+            let nrows = input.nrows();
+            let mut mst = Vec::with_capacity(nrows - 1);
+            let mut in_tree = vec![false; nrows];
+            let mut cur = 0;
+            let mut shortest_edges = vec![(f64::MAX, 1usize); nrows];
+
+            for _ in 0..nrows - 1 {
+                in_tree[cur] = true;
+                let core_cur = core_distances[cur];
+                let mut source = 0;
+                let mut next = 0;
+                let mut distance = f64::MAX;
+
+                for j in 0..nrows {
+                    if in_tree[j] {
+                        continue;
+                    }
+                    let right = shortest_edges[j];
+                    let mut left = (metric.distance(&input.row(cur), &input.row(j)), cur);
+                    #[allow(clippy::float_cmp)]
+                    if alpha != 1.0 {
+                        left.0 /= alpha;
+                    }
+                    let core_j = core_distances[j];
+                    let tmp = if core_j > core_cur { core_j } else { core_cur };
+                    if tmp > left.0 {
+                        left.0 = tmp;
+                    }
+                    if left.0 < right.0 {
+                        shortest_edges[j] = left;
+                        if left.0 < distance {
+                            distance = left.0;
+                            source = left.1;
+                            next = j;
+                        }
+                    } else if right.0 < distance {
+                        distance = right.0;
+                        source = right.1;
+                        next = j;
+                    }
+                }
+                mst.push((source, next, distance));
+                cur = next;
+            }
+            Array1::from_vec(mst)
+        }
+
+        let n_points = 128;
+        let n_dims = 8;
+        let mut seed: u64 = 12345;
+        let mut data_vec = Vec::with_capacity(n_points * n_dims);
+        for _ in 0..(n_points * n_dims) {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            #[allow(clippy::cast_precision_loss)]
+            let val = (seed >> 33) as f64 / (1u64 << 31) as f64 * 10.0 - 5.0;
+            data_vec.push(val);
+        }
+        let data = Array2::from_shape_vec((n_points, n_dims), data_vec).expect("valid shape");
+        let metric = Euclidean::default();
+        let core_distances = Array1::from_iter((0..n_points).map(|i| {
+            let mut dists: Vec<f64> = (0..n_points)
+                .map(|j| metric.distance(&data.row(i), &data.row(j)))
+                .collect();
+            dists.sort_by(|a, b| a.partial_cmp(b).expect("finite"));
+            dists[4]
+        }));
+
+        for alpha in [1.0, 0.5, 2.0] {
+            let actual = super::mst_linkage(data.view(), &metric, core_distances.view(), alpha);
+            let expected = naive_mst_linkage(&data.view(), &metric, &core_distances.view(), alpha);
+            assert_eq!(actual.len(), expected.len());
+            for (a, e) in actual.iter().zip(expected.iter()) {
+                assert_eq!(a.0, e.0);
+                assert_eq!(a.1, e.1);
+                assert_eq!(a.2.to_bits(), e.2.to_bits());
+            }
+        }
     }
 }
