@@ -134,7 +134,8 @@ where
         }
 
         let input = input.as_standard_layout();
-        self.neighborhoods = build_neighborhoods(&input, self.eps, self.metric.clone());
+        self.neighborhoods =
+            build_neighborhoods(&input, self.eps, self.min_samples, self.metric.clone());
         let mut visited = vec![false; input.nrows()];
         self.ordered = Vec::with_capacity(input.nrows());
         self.reachability = vec![A::nan(); input.nrows()];
@@ -241,7 +242,7 @@ fn update<S, A, M>(
         if reachability[o].is_nan() {
             reachability[o] = reachdist;
             seeds.push(o);
-        } else if reachability[o].lt(&reachdist) {
+        } else if reachdist.lt(&reachability[o]) {
             reachability[o] = reachdist;
         }
     }
@@ -262,6 +263,7 @@ struct Neighborhood<A> {
 fn build_neighborhoods<S, A, M>(
     input: &ArrayBase<S, Ix2>,
     eps: A,
+    min_samples: usize,
     metric: M,
 ) -> Vec<Neighborhood<A>>
 where
@@ -276,11 +278,13 @@ where
     let db = BallTree::new(input.view(), metric).expect("non-empty array");
     rows.into_par_iter()
         .map(|p| {
-            let neighbors = db.query_radius(&p, eps).into_iter().collect::<Vec<usize>>();
-            let core_distance = if neighbors.len() > 1 {
-                db.query(&p, 2).1[1]
-            } else {
+            let neighbors = db.query_radius(&p, eps);
+            let core_distance = if neighbors.len() < min_samples {
+                A::nan()
+            } else if min_samples <= 1 {
                 A::zero()
+            } else {
+                db.query(&p, min_samples).1[min_samples - 1]
             };
             Neighborhood {
                 neighbors,
@@ -493,15 +497,46 @@ mod test {
     }
 
     #[test]
+    fn smaller_radius_uses_lowered_reachability() {
+        let mut optics = Optics::new(2.5, 2, Euclidean::default());
+        optics.fit(&array![[0.0_f64], [1.0], [2.0]], None);
+        let (clusters, noise) = optics.extract_clusters_and_noise(1.1);
+        assert_eq!(clusters.len(), 1);
+        assert_eq!(clusters[&0], vec![0, 1, 2]);
+        assert_eq!(noise, [] as [usize; 0]);
+    }
+
+    #[test]
+    fn smaller_radius_requires_core_points_at_min_samples() {
+        let mut optics = Optics::new(20.0, 3, Euclidean::default());
+        optics.fit(&array![[0.0_f64], [1.0], [10.0], [11.0]], None);
+        let (clusters, mut noise) = optics.extract_clusters_and_noise(1.1);
+        noise.sort_unstable();
+        assert!(clusters.is_empty());
+        assert_eq!(noise, vec![0, 1, 2, 3]);
+    }
+
+    #[test]
     fn rows_at_a_subnormal_distance_form_one_cluster() {
-        let data = array![[0.0], [f64::MIN_POSITIVE / 4.0], [f64::MIN_POSITIVE / 2.0]];
+        let a = f64::MIN_POSITIVE / 4.0;
+        assert!(a.is_subnormal());
+        assert!((2.0 * a).is_subnormal());
+        let data = array![[0.0], [a], [-a]];
         let mut model = Optics::new(0.5, 2, Difference);
         let (mut clusters, noise) = model.fit(&data, None);
-        assert!(model.reachability.iter().any(|d| d.is_subnormal()));
+        assert_eq!(model.reachability[1], a);
+        assert_eq!(model.reachability[2], a);
         for v in clusters.values_mut() {
             v.sort_unstable();
         }
         assert_eq!(clusters, hashmap! {0 => vec![0, 1, 2]});
         assert_eq!(noise, [] as [usize; 0]);
+
+        let (mut extracted_clusters, extracted_noise) = model.extract_clusters_and_noise(a);
+        for v in extracted_clusters.values_mut() {
+            v.sort_unstable();
+        }
+        assert_eq!(extracted_clusters, hashmap! {0 => vec![0, 1, 2]});
+        assert_eq!(extracted_noise, [] as [usize; 0]);
     }
 }
