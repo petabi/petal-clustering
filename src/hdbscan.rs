@@ -47,13 +47,28 @@ use crate::union_find::TreeUnionFind;
 /// ```
 #[derive(Debug, Deserialize, Serialize)]
 pub struct HDbscan<A, M> {
-    /// The radius of a neighborhood.
+    /// Distance scaling factor for the mutual reachability distance.
+    ///
+    /// Both MST backends (`boruvka: true` and `boruvka: false`, i.e. Borůvka
+    /// and Prim) assign the edge between points `i` and `j` the weight
+    ///
+    /// `max(core(i), core(j), distance(i, j) / alpha)`.
+    ///
+    /// The core distances `core(i)` are the unscaled distances from point `i`
+    /// to its `min_samples`-th nearest neighbor (including itself); they are
+    /// never divided by `alpha`. `alpha` must be positive and finite;
+    /// non-positive or non-finite values are rejected. The default is `1`,
+    /// which makes the distance term `distance(i, j)`.
+    /// Values greater than `1` reduce the contribution of the distance term,
+    /// while values less than `1` increase it, so a neighbor edge can then
+    /// weigh more than either endpoint's core distance.
     pub alpha: A,
 
     /// The minimum number of points required to form a dense region.
     pub min_samples: usize,
     pub min_cluster_size: usize,
     pub metric: M,
+    /// Use Borůvka's algorithm instead of Prim's algorithm to build the MST.
     pub boruvka: bool,
 }
 
@@ -110,6 +125,11 @@ where
         input: &ArrayBase<S, Ix2>,
         partial_labels: Option<&HashMap<usize, Vec<usize>>>,
     ) -> (HashMap<usize, Vec<usize>>, Vec<usize>, Vec<A>) {
+        assert!(
+            self.alpha > A::zero() && self.alpha.is_finite(),
+            "alpha must be positive and finite"
+        );
+
         if input.is_empty() {
             return (HashMap::new(), Vec::new(), Vec::new());
         } else if input.nrows() == 1 {
@@ -119,7 +139,7 @@ where
         let db = BallTree::new(input.view(), self.metric.clone()).expect("non-empty array");
 
         let (mut mst, _offset) = if self.boruvka {
-            let boruvka = Boruvka::new(db, self.min_samples);
+            let boruvka = Boruvka::new(db, self.min_samples, self.alpha);
             boruvka.min_spanning_tree().into_raw_vec_and_offset()
         } else {
             let core_distances = Array1::from_vec(
@@ -536,7 +556,7 @@ mod test {
 
         let all = array![[0.0, 1.0, 2.0], [10.0, 11.0, 12.0], [20.0, 21.0, 22.0]];
         for boruvka in [false, true] {
-            for n in 1..=all.nrows() {
+            for n in 0..=all.nrows() {
                 let data = all.slice(s![..n, ..]);
                 let mut hdbscan = super::HDbscan {
                     alpha: 1.,
@@ -552,6 +572,65 @@ mod test {
                 assert_eq!(points, (0..n).collect::<Vec<_>>());
                 assert_eq!(scores.len(), n);
             }
+        }
+    }
+
+    #[test]
+    fn fit_rejects_non_positive_or_non_finite_alpha() {
+        use std::panic::catch_unwind;
+
+        use ndarray::Array2;
+
+        use crate::Fit;
+
+        for boruvka in [false, true] {
+            for n in [0, 1, 4] {
+                let data = Array2::zeros((n, 1));
+                for alpha in [0.0_f64, -1.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+                    let panic = catch_unwind(|| {
+                        let mut hdbscan = super::HDbscan {
+                            alpha,
+                            min_samples: 2,
+                            min_cluster_size: 2,
+                            boruvka,
+                            ..super::HDbscan::default()
+                        };
+                        hdbscan.fit(&data, None)
+                    })
+                    .expect_err("fit accepted an invalid alpha");
+                    assert_eq!(
+                        panic.downcast_ref::<&str>(),
+                        Some(&"alpha must be positive and finite"),
+                        "alpha={alpha}, rows={n}, boruvka={boruvka}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn infinite_mutual_reachability_weight() {
+        use ndarray::{array, Array2};
+        use petal_neighbors::distance::Euclidean;
+
+        use crate::Fit;
+
+        let data: Array2<f64> = array![[0.0], [1.0], [7.0], [8.0]];
+        for boruvka in [false, true] {
+            let mut hdbscan = super::HDbscan {
+                alpha: 1e-308,
+                min_samples: 2,
+                min_cluster_size: 2,
+                metric: Euclidean::default(),
+                boruvka,
+            };
+            let (clusters, noise, scores) = hdbscan.fit(&data, None);
+            let mut points: Vec<usize> = clusters.values().flatten().copied().collect();
+            points.extend(&noise);
+            points.sort_unstable();
+            assert_eq!(points, [0, 1, 2, 3]);
+            assert_eq!(scores.len(), data.nrows());
+            assert_eq!(clusters.len(), 2);
         }
     }
 

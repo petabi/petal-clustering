@@ -12,6 +12,18 @@ use rayon::prelude::*;
 use crate::union_find::TreeUnionFind;
 
 #[inline]
+fn scaled_mreach<A: FloatCore>(distance: A, alpha: A, core_a: A, core_b: A) -> A {
+    let mut mreach = distance / alpha;
+    if core_a > mreach {
+        mreach = core_a;
+    }
+    if core_b > mreach {
+        mreach = core_b;
+    }
+    mreach
+}
+
+#[inline]
 fn mreach_from_rdist<A: FloatCore, M: Metric<A> + ?Sized>(
     metric: &M,
     rdist: A,
@@ -30,6 +42,11 @@ fn mreach_from_rdist<A: FloatCore, M: Metric<A> + ?Sized>(
     }
 }
 
+/// Computes an MST using Prim's algorithm.
+///
+/// Edge `(i, j)` has mutual reachability weight
+/// `max(core(i), core(j), distance(i, j) / alpha)` for positive finite `alpha`.
+/// Core distances are not scaled by `alpha`.
 #[allow(clippy::needless_pass_by_value)] // Silences clippy warning. TODO: Update the parameter type to [`ArrayRef`](https://docs.rs/ndarray/latest/ndarray/struct.ArrayRef.html).
 pub fn mst_linkage<A: FloatCore, M: Metric<A> + ?Sized>(
     input: ArrayView2<A>,
@@ -60,9 +77,8 @@ pub fn mst_linkage<A: FloatCore, M: Metric<A> + ?Sized>(
     let mut cur = 0;
     // edge uv: shortest_edges[v] = (mreachability_as_||uv||, u)
     // shortest as in shortest edges to v among all nodes currently in tree
-    let max_val = A::max_value();
     let zero = A::zero();
-    let mut shortest_edges: Vec<(A, usize)> = vec![(max_val, 1); nrows];
+    let mut shortest_edges: Vec<(A, usize)> = vec![(zero, usize::MAX); nrows];
     let scale_by_alpha = alpha != A::one();
     let core_rdist: Vec<A> = if scale_by_alpha {
         Vec::new()
@@ -75,7 +91,7 @@ pub fn mst_linkage<A: FloatCore, M: Metric<A> + ?Sized>(
     let mut shortest_rdist: Vec<A> = if scale_by_alpha {
         Vec::new()
     } else {
-        vec![max_val; nrows]
+        vec![zero; nrows]
     };
 
     for i in 0..nrows - 1 {
@@ -91,28 +107,29 @@ pub fn mst_linkage<A: FloatCore, M: Metric<A> + ?Sized>(
         let mut source: usize = 0;
         let mut next: usize = 0;
         let mut next_pos: Option<usize> = None;
-        let mut distance = max_val;
+        let mut distance = zero;
 
         for (pos, &j) in unvisited.iter().enumerate() {
             let right = shortest_edges[j];
+            let right_present = right.1 != usize::MAX;
             let core_j = core_distances[j];
             let core_max = if core_j > core_cur { core_j } else { core_cur };
 
             // mreach(cur, j) >= max(core_cur, core_j), so if core_max >= right.0,
-            // edge (cur, j) cannot improve shortest_edges[j].
+            // edge (cur, j) cannot improve an existing shortest_edges[j].
             let mut best = right;
-            if core_max < right.0 {
+            if !right_present || core_max < right.0 {
                 if scale_by_alpha {
                     let d = metric.distance(&row_cur, &input.row(j)) / alpha;
                     let mreach = if core_max > d { core_max } else { d };
-                    if mreach < right.0 {
+                    if !right_present || mreach < right.0 {
                         best = (mreach, cur);
                         shortest_edges[j] = best;
                     }
                 } else {
                     let rdist = metric.rdistance(&row_cur, &input.row(j));
                     let right_rdist = shortest_rdist[j];
-                    if !(right.0 < max_val && right_rdist > zero && rdist > right_rdist) {
+                    if !(right_present && right_rdist > zero && rdist > right_rdist) {
                         let core_max_rdist = if core_j > core_cur {
                             core_rdist[j]
                         } else {
@@ -120,7 +137,7 @@ pub fn mst_linkage<A: FloatCore, M: Metric<A> + ?Sized>(
                         };
                         let (mreach, mreach_rdist) =
                             mreach_from_rdist(metric, rdist, core_max, core_max_rdist);
-                        if mreach < right.0 {
+                        if !right_present || mreach < right.0 {
                             best = (mreach, cur);
                             shortest_edges[j] = best;
                             shortest_rdist[j] = mreach_rdist;
@@ -129,7 +146,7 @@ pub fn mst_linkage<A: FloatCore, M: Metric<A> + ?Sized>(
                 }
             }
 
-            if best.0 < distance {
+            if next_pos.is_none() || best.0 < distance {
                 distance = best.0;
                 source = best.1;
                 next = j;
@@ -138,9 +155,7 @@ pub fn mst_linkage<A: FloatCore, M: Metric<A> + ?Sized>(
         }
 
         mst[i] = MaybeUninit::new((source, next, distance)); // check MaybeUninit usage!
-        if let Some(pos) = next_pos {
-            unvisited.remove(pos);
-        }
+        unvisited.remove(next_pos.expect("unvisited point should have a candidate"));
         cur = next;
     }
 
@@ -229,6 +244,9 @@ pub fn condense_mst<A: FloatCore + Div>(
     result
 }
 
+/// Computes an MST using Borůvka's algorithm with Ball Tree pruning.
+///
+/// Uses the same alpha-scaled mutual reachability weight as [`mst_linkage`].
 #[allow(dead_code)]
 pub struct Boruvka<'a, A, M>
 where
@@ -237,9 +255,12 @@ where
 {
     db: BallTree<'a, A, M>,
     min_samples: usize,
+    alpha: A,
     candidates: Candidates<A>,
     components: Components,
     core_distances: Array1<A>,
+    // An infinite bound disables distance pruning, whether a component
+    // is missing a candidate or its best candidate has infinite weight.
     bounds: Vec<A>,
     mst: Vec<(usize, usize, A)>,
 }
@@ -250,15 +271,16 @@ where
     A: FloatCore + AddAssign + DivAssign + FromPrimitive + Sync + Send,
     M: Metric<A> + Sync + Send,
 {
-    pub fn new(db: BallTree<'a, A, M>, min_samples: usize) -> Self {
+    pub fn new(db: BallTree<'a, A, M>, min_samples: usize, alpha: A) -> Self {
         let mut candidates = Candidates::new(db.points.nrows());
         let components = Components::new(db.nodes.len(), db.points.nrows());
-        let bounds = vec![A::max_value(); db.nodes.len()];
-        let core_distances = compute_core_distances(&db, min_samples, &mut candidates);
+        let bounds = vec![A::infinity(); db.nodes.len()];
+        let core_distances = compute_core_distances(&db, min_samples, alpha, &mut candidates);
         let mst = Vec::with_capacity(db.points.nrows() - 1);
         Boruvka {
             db,
             min_samples,
+            alpha,
             candidates,
             components,
             core_distances,
@@ -289,7 +311,7 @@ where
                 continue;
             }
 
-            self.candidates.distances[i] = A::max_value();
+            self.candidates.reset(i);
 
             self.mst.push((src, sink, dist));
 
@@ -325,16 +347,31 @@ where
         self.components.len()
     }
 
-    fn traversal(&mut self, query: usize, reference: usize) {
-        // prune min{||query - ref||} >= bound_query
-        let node_dist = self.db.node_distance_lower_bound(query, reference);
-        if node_dist >= self.bounds[query] {
-            return;
+    #[inline]
+    fn should_prune(&self, query: usize, reference: usize) -> bool {
+        // prune when min mreachability(query, ref) >= bound_query.
+        // mreachability(i, j) >= distance(i, j) / alpha, so the node distance
+        // lower bound must be scaled by alpha before comparing it with the
+        // candidate bound.
+        let bound = self.bounds[query];
+        if bound.is_finite() {
+            let node_dist = self.db.node_distance_lower_bound(query, reference);
+            let lower = if self.alpha == A::one() {
+                node_dist
+            } else {
+                node_dist / self.alpha
+            };
+            if lower >= bound {
+                return true;
+            }
         }
         // prune when query and ref are in the same component
-        if self.components.node[query] == self.components.node[reference]
+        self.components.node[query] == self.components.node[reference]
             && self.components.node[query] != u32::MAX
-        {
+    }
+
+    fn traversal(&mut self, query: usize, reference: usize) {
+        if self.should_prune(query, reference) {
             return;
         }
 
@@ -349,23 +386,34 @@ where
                 let mut upper = A::zero();
                 for &i in self.db.points_of(query) {
                     let c1 = self.components.point[i];
+                    let mut candidate = self.candidates.weight(c1);
                     // mreach(i, j) >= core_i > candidate[c1]
                     // i.e. current best candidate for component c1 => prune
-                    if self.core_distances[i] > self.candidates.distances[c1] {
-                        continue;
+                    if let Some(weight) = candidate {
+                        if self.core_distances[i] > weight {
+                            continue;
+                        }
                     }
                     for &j in self.db.points_of(reference) {
                         let c2 = self.components.point[j];
                         // mreach(i, j) >= core_j > candidate[c1] => prune
                         // i, j in the same component => prune
-                        if self.core_distances[j] > self.candidates.distances[c1] || c1 == c2 {
+                        if c1 == c2 {
                             continue;
+                        }
+                        if let Some(weight) = candidate {
+                            if self.core_distances[j] > weight {
+                                continue;
+                            }
                         }
 
                         let mut mreach = self
                             .db
                             .metric
                             .distance(&self.db.points.row(i), &self.db.points.row(j));
+                        if self.alpha != A::one() {
+                            mreach /= self.alpha;
+                        }
                         if self.core_distances[j] > mreach {
                             mreach = self.core_distances[j];
                         }
@@ -373,13 +421,12 @@ where
                             mreach = self.core_distances[i];
                         }
 
-                        if mreach < self.candidates.distances[c1] {
+                        if candidate.is_none_or(|weight| mreach < weight) {
                             self.candidates.update(c1, (i, j, mreach));
+                            candidate = Some(mreach);
                         }
                     }
-                    if self.candidates.distances[c1] > upper {
-                        upper = self.candidates.distances[c1];
-                    }
+                    upper = upper.max(candidate.unwrap_or_else(A::infinity));
                 }
 
                 // Use only the upper bound (max candidate distance) for
@@ -426,7 +473,7 @@ where
     }
 
     fn reset_bounds(&mut self) {
-        self.bounds.iter_mut().for_each(|v| *v = A::max_value());
+        self.bounds.fill(A::infinity());
     }
 
     #[inline]
@@ -435,11 +482,7 @@ where
         let right = left + 1;
 
         // Use only upper bound (max of children)
-        if self.bounds[left] > self.bounds[right] {
-            self.bounds[left]
-        } else {
-            self.bounds[right]
-        }
+        self.bounds[left].max(self.bounds[right])
     }
 }
 
@@ -447,14 +490,16 @@ where
 fn compute_core_distances<A, M>(
     db: &BallTree<A, M>,
     min_samples: usize,
+    alpha: A,
     candidates: &mut Candidates<A>,
 ) -> Array1<A>
 where
     A: AddAssign + DivAssign + FromPrimitive + FloatCore + Sync + Send,
     M: Metric<A> + Sync + Send,
 {
-    let mut knn_indices = vec![0; db.points.nrows() * min_samples];
-    let mut core_distances = vec![A::zero(); db.points.nrows()];
+    let nrows = db.points.nrows();
+    let mut knn_indices = vec![0; nrows * min_samples];
+    let mut core_distances = vec![A::zero(); nrows];
     let rows: Vec<(usize, (&mut [usize], &mut A))> = knn_indices
         .chunks_mut(min_samples)
         .zip(core_distances.iter_mut())
@@ -467,13 +512,28 @@ where
         *dist = *d.last().expect("ball tree query failed");
     });
 
+    let scale_distance = alpha < A::one();
     knn_indices
         .chunks_exact(min_samples)
         .enumerate()
         .for_each(|(n, row)| {
-            for val in row.iter().skip(1).rev() {
-                if core_distances[*val] <= core_distances[n] {
-                    candidates.update(n, (n, *val, core_distances[n]));
+            let core_n = core_distances[n];
+            let row_n = db.points.row(n);
+            for &val in row.iter().skip(1).rev() {
+                if core_distances[val] <= core_n {
+                    let optimal = if scale_distance {
+                        let distance = db.metric.distance(&row_n, &db.points.row(val));
+                        let mreach = scaled_mreach(distance, alpha, core_n, core_distances[val]);
+                        mreach <= core_n
+                    } else {
+                        // For alpha >= 1, a kNN witness has distance <= core_n
+                        // and distance / alpha <= core_n, so its edge attains
+                        // the core-distance lower bound.
+                        true
+                    };
+                    if optimal {
+                        candidates.update(n, (n, val, core_n));
+                    }
                 }
             }
         });
@@ -495,12 +555,19 @@ impl<A: FloatCore> Candidates<A> {
         let neighbors = vec![u32::MAX; n];
         // define max_value as NULL
         let points = vec![u32::MAX; n];
-        // define max_value as infinite far
-        let distances = vec![A::max_value(); n];
+        let distances = vec![A::zero(); n];
         Self {
             points,
             neighbors,
             distances,
+        }
+    }
+
+    fn weight(&self, i: usize) -> Option<A> {
+        if self.is_undefined(i) {
+            None
+        } else {
+            Some(self.distances[i])
         }
     }
 
@@ -525,7 +592,7 @@ impl<A: FloatCore> Candidates<A> {
     fn reset(&mut self, i: usize) {
         self.points[i] = u32::MAX;
         self.neighbors[i] = u32::MAX;
-        self.distances[i] = A::max_value();
+        self.distances[i] = A::zero();
     }
 
     fn is_undefined(&self, i: usize) -> bool {
@@ -685,7 +752,7 @@ mod test {
         ]);
 
         let db = BallTree::new(input, Euclidean::default()).unwrap();
-        let boruvka = super::Boruvka::new(db, 2);
+        let boruvka = super::Boruvka::new(db, 2, 1.0);
         let mst = boruvka.min_spanning_tree();
 
         let answer = arr1(&[
@@ -730,7 +797,7 @@ mod test {
 
         // Compute MST using Boruvka
         let db_boruvka = BallTree::new(data.view(), metric.clone()).expect("non-empty array");
-        let boruvka = super::Boruvka::new(db_boruvka, min_samples);
+        let boruvka = super::Boruvka::new(db_boruvka, min_samples, 1.0);
         let mst_boruvka = boruvka.min_spanning_tree();
         let weight_boruvka: f64 = mst_boruvka.iter().map(|(_, _, w)| *w).sum();
 
@@ -759,6 +826,171 @@ mod test {
             (weight_boruvka - weight_prim).abs() < 1e-10,
             "MST weights differ: Boruvka={weight_boruvka}, Prim={weight_prim}"
         );
+    }
+
+    /// Dataset is large enough to exercise tree pruning.
+    #[test]
+    fn boruvka_prim_alpha_mst_consistency() {
+        use ndarray::Array2;
+        use petal_neighbors::distance::Euclidean;
+        use petal_neighbors::BallTree;
+
+        let n_points = 1024;
+        let n_dims = 8;
+        let min_samples = 15;
+
+        let mut seed: u64 = 42;
+        let mut data_vec = Vec::with_capacity(n_points * n_dims);
+        for _ in 0..(n_points * n_dims) {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            #[allow(clippy::cast_precision_loss)]
+            let val = (seed >> 33) as f64 / (1u64 << 31) as f64 * 20.0 - 10.0;
+            data_vec.push(val);
+        }
+        let data: Array2<f64> =
+            Array2::from_shape_vec((n_points, n_dims), data_vec).expect("valid shape");
+        let metric = Euclidean::default();
+
+        let db_prim = BallTree::new(data.view(), metric.clone()).expect("non-empty array");
+        let core_distances = ndarray::Array1::from_vec(
+            data.rows()
+                .into_iter()
+                .map(|r| {
+                    db_prim
+                        .query(&r, min_samples)
+                        .1
+                        .last()
+                        .copied()
+                        .expect("at least one point")
+                })
+                .collect(),
+        );
+
+        for alpha in [0.5, 1.0, 2.0] {
+            let db_boruvka = BallTree::new(data.view(), metric.clone()).expect("non-empty array");
+            let boruvka = super::Boruvka::new(db_boruvka, min_samples, alpha);
+            let mst_boruvka = boruvka.min_spanning_tree();
+            let weight_boruvka: f64 = mst_boruvka.iter().map(|(_, _, w)| *w).sum();
+
+            let mst_prim = super::mst_linkage(data.view(), &metric, core_distances.view(), alpha);
+            let weight_prim: f64 = mst_prim.iter().map(|(_, _, w)| *w).sum();
+
+            // Tied edge choices may differ, but all MSTs have the same total weight.
+            assert!(
+                (weight_boruvka - weight_prim).abs() < 1e-8,
+                "MST weights differ at alpha={alpha}: Boruvka={weight_boruvka}, Prim={weight_prim}"
+            );
+        }
+    }
+
+    #[test]
+    fn boruvka_alpha_scaling_joining_weight() {
+        use ndarray::{arr1, arr2};
+        use petal_neighbors::distance::Euclidean;
+        use petal_neighbors::BallTree;
+
+        let input: ndarray::Array2<f64> = arr2(&[[0.0], [1.0], [7.0], [8.0]]);
+        let metric = Euclidean::default();
+        let core_distances = arr1(&[1.0_f64, 1.0, 1.0, 1.0]);
+
+        for (alpha, expected_join) in [(0.5_f64, 12.0), (1.0, 6.0), (2.0, 3.0)] {
+            let db = BallTree::new(input.view(), metric.clone()).expect("non-empty array");
+            let mst_boruvka = super::Boruvka::new(db, 2, alpha).min_spanning_tree();
+            let joining_boruvka: Vec<_> = mst_boruvka
+                .iter()
+                .copied()
+                .filter(|&(i, j, _)| (i < 2) != (j < 2))
+                .collect();
+            assert_eq!(joining_boruvka.len(), 1);
+            assert!(
+                (joining_boruvka[0].2 - expected_join).abs() < 1e-12,
+                "Boruvka alpha={alpha}: expected joining weight {expected_join}, got {}",
+                joining_boruvka[0].2
+            );
+
+            let mst_prim = super::mst_linkage(input.view(), &metric, core_distances.view(), alpha);
+            let joining_prim: Vec<_> = mst_prim
+                .iter()
+                .copied()
+                .filter(|&(i, j, _)| (i < 2) != (j < 2))
+                .collect();
+            assert_eq!(joining_prim.len(), 1);
+            assert!(
+                (joining_prim[0].2 - expected_join).abs() < 1e-12,
+                "Prim alpha={alpha}: expected joining weight {expected_join}, got {}",
+                joining_prim[0].2
+            );
+
+            let weight_boruvka: f64 = mst_boruvka.iter().map(|(_, _, w)| *w).sum();
+            let weight_prim: f64 = mst_prim.iter().map(|(_, _, w)| *w).sum();
+            assert!(
+                (weight_boruvka - weight_prim).abs() < 1e-12,
+                "MST weights differ at alpha={alpha}: Boruvka={weight_boruvka}, Prim={weight_prim}"
+            );
+        }
+    }
+
+    #[test]
+    fn mst_handles_infinite_mutual_reachability_weights() {
+        use ndarray::{arr2, Array1, Array2};
+        use petal_neighbors::distance::Euclidean;
+        use petal_neighbors::BallTree;
+
+        fn find(parent: &mut [usize], mut x: usize) -> usize {
+            while parent[x] != x {
+                parent[x] = parent[parent[x]];
+                x = parent[x];
+            }
+            x
+        }
+
+        let input: Array2<f64> = arr2(&[[0.0], [1.0], [7.0], [8.0]]);
+        let metric = Euclidean::default();
+        let core_distances = Array1::from_elem(4, 1.0_f64);
+        let alpha = 1e-308_f64;
+        let expected_finite = 1.0_f64 / alpha;
+        let nrows = input.nrows();
+
+        let db = BallTree::new(input.view(), metric.clone()).expect("non-empty array");
+        let boruvka = super::Boruvka::new(db, 2, alpha).min_spanning_tree();
+        let prim = super::mst_linkage(input.view(), &metric, core_distances.view(), alpha);
+
+        for (name, mst) in [("Boruvka", boruvka), ("Prim", prim)] {
+            assert_eq!(mst.len(), nrows - 1, "{name}");
+            let mut weights: Vec<f64> = mst.iter().map(|&(_, _, weight)| weight).collect();
+            weights.sort_by(|a, b| a.partial_cmp(b).expect("finite or infinite weights"));
+            assert!(
+                (weights[0] - expected_finite).abs() <= expected_finite * 1e-12,
+                "{name}: unexpected finite weight {}",
+                weights[0]
+            );
+            assert!(
+                (weights[1] - expected_finite).abs() <= expected_finite * 1e-12,
+                "{name}: unexpected finite weight {}",
+                weights[1]
+            );
+            assert!(
+                weights[2].is_infinite() && weights[2].is_sign_positive(),
+                "{name}: expected positive infinite joining weight, got {}",
+                weights[2]
+            );
+
+            let mut parent: Vec<usize> = (0..nrows).collect();
+            for &(source, sink, _) in &mst {
+                assert!(
+                    source < nrows && sink < nrows && source != sink,
+                    "{name}: invalid endpoints ({source}, {sink})"
+                );
+                let source_root = find(&mut parent, source);
+                let sink_root = find(&mut parent, sink);
+                assert_ne!(source_root, sink_root, "{name}: cycle in MST");
+                parent[sink_root] = source_root;
+            }
+            let root = find(&mut parent, 0);
+            for point in 1..nrows {
+                assert_eq!(find(&mut parent, point), root, "{name}: disconnected MST");
+            }
+        }
     }
 
     #[test]

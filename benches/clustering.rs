@@ -45,18 +45,25 @@ macro_rules! benchmark_type {
                 });
 
                 for (name, boruvka) in [("hdbscan_boruvka", true), ("hdbscan_prim", false)] {
-                    group.bench_with_input(BenchmarkId::new(name, dim), &input, |b, input| {
-                        b.iter(|| {
-                            let mut model = HDbscan {
-                                alpha: 1.0,
-                                min_samples: 8,
-                                min_cluster_size: 8,
-                                metric: Euclidean::default(),
-                                boruvka,
-                            };
-                            black_box(model.fit(black_box(input), None))
-                        });
-                    });
+                    // The unsuffixed IDs keep the alpha = 1 baseline comparable.
+                    for (suffix, alpha) in [("", 1.0), ("_alpha2", 2.0)] {
+                        group.bench_with_input(
+                            BenchmarkId::new(format!("{name}{suffix}"), dim),
+                            &input,
+                            |b, input| {
+                                b.iter(|| {
+                                    let mut model = HDbscan {
+                                        alpha,
+                                        min_samples: 8,
+                                        min_cluster_size: 8,
+                                        metric: Euclidean::default(),
+                                        boruvka,
+                                    };
+                                    black_box(model.fit(black_box(input), None))
+                                });
+                            },
+                        );
+                    }
                 }
                 group.finish();
             }
