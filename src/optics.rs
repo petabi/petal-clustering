@@ -153,6 +153,11 @@ where
                 &mut visited,
             );
         }
+        for (idx, is_visited) in visited.iter().enumerate() {
+            if !*is_visited {
+                self.ordered.push(idx);
+            }
+        }
         self.extract_clusters_and_noise(self.eps)
     }
 }
@@ -378,18 +383,64 @@ mod test {
         assert_eq!(first.fit(&contiguous, None), second.fit(&strided, None));
     }
 
-    fn sorted_fit(
-        data: &Array2<f64>,
-        eps: f64,
-        min_samples: usize,
+    fn sorted_result(
+        (mut clusters, mut noise): (HashMap<usize, Vec<usize>>, Vec<usize>),
     ) -> (HashMap<usize, Vec<usize>>, Vec<usize>) {
-        let (mut clusters, mut noise) =
-            Optics::new(eps, min_samples, Euclidean::default()).fit(data, None);
         for v in clusters.values_mut() {
             v.sort_unstable();
         }
         noise.sort_unstable();
         (clusters, noise)
+    }
+
+    fn sorted_fit(
+        data: &Array2<f64>,
+        eps: f64,
+        min_samples: usize,
+    ) -> (HashMap<usize, Vec<usize>>, Vec<usize>) {
+        sorted_result(Optics::new(eps, min_samples, Euclidean::default()).fit(data, None))
+    }
+
+    #[test]
+    fn early_border_row_joins_cluster_from_core_point() {
+        let data = array![[0.0], [1.0], [2.0]];
+        let mut model = Optics::new(1.1, 3, Euclidean::default());
+        assert_eq!(
+            sorted_result(model.fit(&data, None)),
+            (hashmap! {0 => vec![0, 1, 2]}, vec![])
+        );
+        assert_eq!(
+            sorted_result(model.extract_clusters_and_noise(1.1)),
+            (hashmap! {0 => vec![0, 1, 2]}, vec![])
+        );
+    }
+
+    #[test]
+    fn isolated_row_is_reported_as_noise() {
+        let data = array![[0.0], [1.0], [10.0]];
+        let mut model = Optics::new(1.5, 2, Euclidean::default());
+        assert_eq!(
+            sorted_result(model.fit(&data, None)),
+            (hashmap! {0 => vec![0, 1]}, vec![2])
+        );
+        assert_eq!(
+            sorted_result(model.extract_clusters_and_noise(1.5)),
+            (hashmap! {0 => vec![0, 1]}, vec![2])
+        );
+    }
+
+    #[test]
+    fn data_without_core_points_is_all_noise() {
+        let data = array![[0.0], [10.0], [20.0]];
+        let mut model = Optics::new(1.0, 2, Euclidean::default());
+        assert_eq!(
+            sorted_result(model.fit(&data, None)),
+            (HashMap::new(), vec![0, 1, 2])
+        );
+        assert_eq!(
+            sorted_result(model.extract_clusters_and_noise(1.0)),
+            (HashMap::new(), vec![0, 1, 2])
+        );
     }
 
     #[test]
