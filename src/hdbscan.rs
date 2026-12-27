@@ -125,6 +125,11 @@ where
         input: &ArrayBase<S, Ix2>,
         partial_labels: Option<&HashMap<usize, Vec<usize>>>,
     ) -> (HashMap<usize, Vec<usize>>, Vec<usize>, Vec<A>) {
+        assert!(
+            self.alpha > A::zero() && self.alpha.is_finite(),
+            "alpha must be positive and finite"
+        );
+
         if input.is_empty() {
             return (HashMap::new(), Vec::new(), Vec::new());
         } else if input.nrows() == 1 {
@@ -551,7 +556,7 @@ mod test {
 
         let all = array![[0.0, 1.0, 2.0], [10.0, 11.0, 12.0], [20.0, 21.0, 22.0]];
         for boruvka in [false, true] {
-            for n in 1..=all.nrows() {
+            for n in 0..=all.nrows() {
                 let data = all.slice(s![..n, ..]);
                 let mut hdbscan = super::HDbscan {
                     alpha: 1.,
@@ -566,6 +571,39 @@ mod test {
                 points.sort_unstable();
                 assert_eq!(points, (0..n).collect::<Vec<_>>());
                 assert_eq!(scores.len(), n);
+            }
+        }
+    }
+
+    #[test]
+    fn fit_rejects_non_positive_or_non_finite_alpha() {
+        use std::panic::catch_unwind;
+
+        use ndarray::Array2;
+
+        use crate::Fit;
+
+        for boruvka in [false, true] {
+            for n in [0, 1, 4] {
+                let data = Array2::zeros((n, 1));
+                for alpha in [0.0_f64, -1.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+                    let panic = catch_unwind(|| {
+                        let mut hdbscan = super::HDbscan {
+                            alpha,
+                            min_samples: 2,
+                            min_cluster_size: 2,
+                            boruvka,
+                            ..super::HDbscan::default()
+                        };
+                        hdbscan.fit(&data, None)
+                    })
+                    .expect_err("fit accepted an invalid alpha");
+                    assert_eq!(
+                        panic.downcast_ref::<&str>(),
+                        Some(&"alpha must be positive and finite"),
+                        "alpha={alpha}, rows={n}, boruvka={boruvka}"
+                    );
+                }
             }
         }
     }

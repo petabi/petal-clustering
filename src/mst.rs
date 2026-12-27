@@ -72,11 +72,6 @@ pub fn mst_linkage<A: FloatCore, M: Metric<A> + ?Sized>(
         return Array1::from_vec(vec![(0, 0, A::zero())]);
     }
 
-    assert!(
-        alpha > A::zero() && alpha.is_finite(),
-        "alpha must be positive and finite"
-    );
-
     let mut mst = Array1::<(usize, usize, A)>::uninit(nrows - 1);
     let mut unvisited: Vec<usize> = (1..nrows).collect();
     let mut cur = 0;
@@ -264,7 +259,9 @@ where
     candidates: Candidates<A>,
     components: Components,
     core_distances: Array1<A>,
-    bounds: Vec<Option<A>>,
+    // An infinite bound disables distance pruning, whether a component
+    // is missing a candidate or its best candidate has infinite weight.
+    bounds: Vec<A>,
     mst: Vec<(usize, usize, A)>,
 }
 
@@ -275,13 +272,9 @@ where
     M: Metric<A> + Sync + Send,
 {
     pub fn new(db: BallTree<'a, A, M>, min_samples: usize, alpha: A) -> Self {
-        assert!(
-            alpha > A::zero() && alpha.is_finite(),
-            "alpha must be positive and finite"
-        );
         let mut candidates = Candidates::new(db.points.nrows());
         let components = Components::new(db.nodes.len(), db.points.nrows());
-        let bounds = vec![None; db.nodes.len()];
+        let bounds = vec![A::infinity(); db.nodes.len()];
         let core_distances = compute_core_distances(&db, min_samples, alpha, &mut candidates);
         let mst = Vec::with_capacity(db.points.nrows() - 1);
         Boruvka {
@@ -360,7 +353,8 @@ where
         // mreachability(i, j) >= distance(i, j) / alpha, so the node distance
         // lower bound must be scaled by alpha before comparing it with the
         // candidate bound.
-        if let Some(bound) = self.bounds[query] {
+        let bound = self.bounds[query];
+        if bound.is_finite() {
             let node_dist = self.db.node_distance_lower_bound(query, reference);
             let lower = if self.alpha == A::one() {
                 node_dist
@@ -389,7 +383,7 @@ where
             self.db.compare_nodes(query, reference),
         ) {
             (None, None, _) => {
-                let mut upper: Option<A> = Some(A::zero());
+                let mut upper = A::zero();
                 for &i in self.db.points_of(query) {
                     let c1 = self.components.point[i];
                     let mut candidate = self.candidates.weight(c1);
@@ -432,23 +426,18 @@ where
                             candidate = Some(mreach);
                         }
                     }
-                    upper = match (upper, candidate) {
-                        (Some(current), Some(weight)) => {
-                            Some(if weight > current { weight } else { current })
-                        }
-                        _ => None,
-                    };
+                    upper = upper.max(candidate.unwrap_or_else(A::infinity));
                 }
 
                 // Use only the upper bound (max candidate distance) for
                 // simplicity and performance.
-                if bound_is_tighter(upper, self.bounds[query]) {
+                if upper < self.bounds[query] {
                     self.bounds[query] = upper;
                     let mut cur = query;
                     while cur > 0 {
                         let p = (cur - 1) / 2;
                         let new_bound = self.bound(p);
-                        if !bound_is_tighter(new_bound, self.bounds[p]) {
+                        if new_bound >= self.bounds[p] {
                             break;
                         }
                         self.bounds[p] = new_bound;
@@ -484,32 +473,16 @@ where
     }
 
     fn reset_bounds(&mut self) {
-        self.bounds.iter_mut().for_each(|v| *v = None);
+        self.bounds.fill(A::infinity());
     }
 
     #[inline]
-    fn bound(&self, parent: usize) -> Option<A> {
+    fn bound(&self, parent: usize) -> A {
         let left = 2 * parent + 1;
         let right = left + 1;
 
         // Use only upper bound (max of children)
-        match (self.bounds[left], self.bounds[right]) {
-            (Some(left_bound), Some(right_bound)) => Some(if left_bound > right_bound {
-                left_bound
-            } else {
-                right_bound
-            }),
-            _ => None,
-        }
-    }
-}
-
-#[inline]
-fn bound_is_tighter<A: FloatCore>(new: Option<A>, current: Option<A>) -> bool {
-    match (new, current) {
-        (Some(new_bound), Some(current_bound)) => new_bound < current_bound,
-        (Some(_), None) => true,
-        _ => false,
+        self.bounds[left].max(self.bounds[right])
     }
 }
 
@@ -1017,32 +990,6 @@ mod test {
             for point in 1..nrows {
                 assert_eq!(find(&mut parent, point), root, "{name}: disconnected MST");
             }
-        }
-    }
-
-    #[test]
-    fn mst_rejects_non_positive_or_non_finite_alpha() {
-        use std::panic::{catch_unwind, AssertUnwindSafe};
-
-        use ndarray::{arr2, Array1, Array2};
-        use petal_neighbors::distance::Euclidean;
-        use petal_neighbors::BallTree;
-
-        let input: Array2<f64> = arr2(&[[0.0], [1.0], [7.0], [8.0]]);
-        let metric = Euclidean::default();
-        let core_distances = Array1::from_elem(4, 1.0_f64);
-
-        for alpha in [0.0_f64, -1.0, f64::NAN, f64::INFINITY] {
-            let prim = catch_unwind(AssertUnwindSafe(|| {
-                let _ = super::mst_linkage(input.view(), &metric, core_distances.view(), alpha);
-            }));
-            assert!(prim.is_err(), "Prim accepted invalid alpha={alpha}");
-
-            let boruvka = catch_unwind(AssertUnwindSafe(|| {
-                let db = BallTree::new(input.view(), metric.clone()).expect("non-empty array");
-                let _ = super::Boruvka::new(db, 2, alpha);
-            }));
-            assert!(boruvka.is_err(), "Boruvka accepted invalid alpha={alpha}");
         }
     }
 
