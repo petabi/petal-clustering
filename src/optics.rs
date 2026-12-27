@@ -84,7 +84,6 @@ where
         let mut clusters: HashMap<usize, Vec<usize>> = HashMap::new();
 
         for &id in &self.ordered {
-            // A row that no other row reaches has a reachability of NaN, which is never within `eps`.
             if self.reachability[id] <= eps {
                 if clusters.is_empty() {
                     noise.push(id);
