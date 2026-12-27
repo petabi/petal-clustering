@@ -84,7 +84,7 @@ where
         let mut clusters: HashMap<usize, Vec<usize>> = HashMap::new();
 
         for &id in &self.ordered {
-            if self.reachability[id].is_normal() && self.reachability[id] <= eps {
+            if self.reachability[id] <= eps {
                 if clusters.is_empty() {
                     noise.push(id);
                 } else {
@@ -233,7 +233,7 @@ fn update<S, A, M>(
             continue;
         }
         let reachdist = reachability_distance(o, id, input, neighborhood, metric);
-        if !reachability[o].is_normal() {
+        if reachability[o].is_nan() {
             reachability[o] = reachdist;
             seeds.push(o);
         } else if reachability[o].lt(&reachdist) {
@@ -308,7 +308,7 @@ where
 #[cfg(test)]
 mod test {
     use maplit::hashmap;
-    use ndarray::{array, aview2, Array2};
+    use ndarray::{array, aview2, Array2, ArrayView1};
 
     use super::*;
 
@@ -376,5 +376,81 @@ mod test {
         let mut first = Optics::new(0.1, 2, Euclidean::default());
         let mut second = Optics::new(0.1, 2, Euclidean::default());
         assert_eq!(first.fit(&contiguous, None), second.fit(&strided, None));
+    }
+
+    fn sorted_fit(
+        data: &Array2<f64>,
+        eps: f64,
+        min_samples: usize,
+    ) -> (HashMap<usize, Vec<usize>>, Vec<usize>) {
+        let (mut clusters, mut noise) =
+            Optics::new(eps, min_samples, Euclidean::default()).fit(data, None);
+        for v in clusters.values_mut() {
+            v.sort_unstable();
+        }
+        noise.sort_unstable();
+        (clusters, noise)
+    }
+
+    #[test]
+    fn equal_rows_form_one_cluster() {
+        let data = Array2::from_elem((5, 2), 1.0);
+        assert_eq!(
+            sorted_fit(&data, 0.5, 2),
+            (hashmap! {0 => vec![0, 1, 2, 3, 4]}, vec![])
+        );
+    }
+
+    #[test]
+    fn equal_rows_join_the_cluster_around_them() {
+        let data = array![
+            [1.0, 2.0],
+            [1.0, 2.0],
+            [1.0, 2.0],
+            [1.1, 2.0],
+            [5.0, 5.0],
+            [5.0, 5.0],
+            [5.0, 5.2],
+        ];
+        assert_eq!(
+            sorted_fit(&data, 0.5, 2),
+            (hashmap! {0 => vec![0, 1, 2, 3], 1 => vec![4, 5, 6]}, vec![])
+        );
+    }
+
+    /// The plain difference of one-dimensional rows. `Euclidean` squares it, which turns a
+    /// subnormal difference into zero.
+    #[derive(Clone)]
+    struct Difference;
+
+    impl Metric<f64> for Difference {
+        fn distance(&self, a: &ArrayView1<f64>, b: &ArrayView1<f64>) -> f64 {
+            (a[0] - b[0]).abs()
+        }
+
+        fn rdistance(&self, a: &ArrayView1<f64>, b: &ArrayView1<f64>) -> f64 {
+            self.distance(a, b)
+        }
+
+        fn rdistance_to_distance(&self, d: f64) -> f64 {
+            d
+        }
+
+        fn distance_to_rdistance(&self, d: f64) -> f64 {
+            d
+        }
+    }
+
+    #[test]
+    fn rows_at_a_subnormal_distance_form_one_cluster() {
+        let data = array![[0.0], [f64::MIN_POSITIVE / 4.0], [f64::MIN_POSITIVE / 2.0]];
+        let mut model = Optics::new(0.5, 2, Difference);
+        let (mut clusters, noise) = model.fit(&data, None);
+        assert!(model.reachability.iter().any(|d| d.is_subnormal()));
+        for v in clusters.values_mut() {
+            v.sort_unstable();
+        }
+        assert_eq!(clusters, hashmap! {0 => vec![0, 1, 2]});
+        assert_eq!(noise, [] as [usize; 0]);
     }
 }
