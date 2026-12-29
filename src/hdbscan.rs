@@ -16,6 +16,22 @@ use crate::union_find::TreeUnionFind;
 /// HDBSCAN (hierarchical density-based spatial clustering of applications with noise)
 /// clustering algorithm.
 ///
+/// # Duplicate points
+///
+/// Duplicate points can distort cluster stability and therefore flat clustering.
+/// When `min_samples` is no greater than the number of copies of a point, its
+/// core distance is zero, and the mutual reachability distance between the
+/// duplicates is zero as well. A zero-distance merge is assigned a density of
+/// `A::max_value()` instead of infinity, avoiding division by zero, but the
+/// saturated density can dominate the stability computation and lead to
+/// misleading flat cluster assignments.
+///
+/// Setting `min_samples` higher than the maximum number of duplicate copies at
+/// any location avoids zero core distances. The copy count includes the point
+/// itself, and `min_samples` cannot exceed the number of rows. If all rows are
+/// identical, no valid `min_samples` exceeds their multiplicity, so zero
+/// distances and their effects remain.
+///
 /// # Examples
 ///
 /// ```
@@ -631,6 +647,57 @@ mod test {
             assert_eq!(points, [0, 1, 2, 3]);
             assert_eq!(scores.len(), data.nrows());
             assert_eq!(clusters.len(), 2);
+        }
+    }
+
+    #[test]
+    fn duplicate_points_produce_finite_in_range_glosh_scores() {
+        use ndarray::{array, Array2};
+        use petal_neighbors::distance::Euclidean;
+
+        use crate::Fit;
+
+        let data: Array2<f64> = array![
+            [0.0, 0.0],
+            [0.0, 0.0],
+            [0.0, 0.0],
+            [0.1, 0.0],
+            [0.2, 0.0],
+            [10.0, 10.0],
+            [10.0, 10.0],
+            [10.1, 10.0],
+            [-10.0, 5.0],
+        ];
+        for boruvka in [false, true] {
+            for min_samples in [2, 4] {
+                let mut hdbscan = super::HDbscan {
+                    alpha: 1.,
+                    min_samples,
+                    min_cluster_size: 2,
+                    metric: Euclidean::default(),
+                    boruvka,
+                };
+                let (clusters, noise, scores) = hdbscan.fit(&data, None);
+
+                let mut points: Vec<usize> = clusters.values().flatten().copied().collect();
+                points.extend(&noise);
+                points.sort_unstable();
+                assert_eq!(points, (0..data.nrows()).collect::<Vec<_>>());
+
+                assert_eq!(scores.len(), data.nrows());
+                for (i, &score) in scores.iter().enumerate() {
+                    assert!(
+                        score.is_finite(),
+                        "non-finite GLOSH score at point {i}: \
+                         min_samples={min_samples}, boruvka={boruvka}, score={score}"
+                    );
+                    assert!(
+                        (0.0..=1.0).contains(&score),
+                        "out-of-range GLOSH score at point {i}: \
+                         min_samples={min_samples}, boruvka={boruvka}, score={score}"
+                    );
+                }
+            }
         }
     }
 

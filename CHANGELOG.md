@@ -13,6 +13,12 @@ Versioning](https://semver.org/spec/v2.0.0.html).
   distance of zero, or below the normal range of the floating-point type, was
   taken for one not yet known.
 
+### Documentation
+
+- `HDbscan` now documents how duplicate points can affect cluster stability and
+  flat clustering, and how `min_samples` can avoid zero core distances except
+  when all rows are identical. (fixes #70)
+
 ## [0.14.1] - 2026-12-25
 
 ### Fixed
