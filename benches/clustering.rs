@@ -58,6 +58,7 @@ macro_rules! benchmark_type {
                                         min_cluster_size: 8,
                                         metric: Euclidean::default(),
                                         boruvka,
+                                        allow_single_cluster: false,
                                     };
                                     black_box(model.fit(black_box(input), None))
                                 });

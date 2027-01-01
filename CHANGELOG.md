@@ -7,6 +7,14 @@ Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- `HDbscan` supports opt-in single-cluster selection for unsupervised fits.
+  Set `allow_single_cluster` to `true` to let Excess of Mass select the root
+  of the condensed tree. Existing struct literals that list every field
+  should add `allow_single_cluster: false` to keep the default behavior.
+  (fixes #115)
+
 ### Fixed
 
 - `Optics` no longer puts equal rows into clusters of their own. A reachability

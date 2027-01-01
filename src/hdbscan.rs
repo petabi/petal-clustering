@@ -53,6 +53,7 @@ use crate::union_find::TreeUnionFind;
 ///    min_cluster_size: 2,
 ///    metric: Euclidean::default(),
 ///    boruvka: false,
+///    allow_single_cluster: false,
 /// };
 /// let (clusters, noise, _outlier_scores) = hdbscan.fit(&points, None);
 /// assert_eq!(clusters.len(), 2);   // two clusters found
@@ -86,6 +87,15 @@ pub struct HDbscan<A, M> {
     pub metric: M,
     /// Use Borůvka's algorithm instead of Prim's algorithm to build the MST.
     pub boruvka: bool,
+    /// Allow Excess of Mass (EOM) selection to choose the root of the condensed tree.
+    ///
+    /// Defaults to `false` and applies only to unsupervised fits.
+    /// When EOM selects the root, a point joins it only if the lambda of its
+    /// own edge is at least the largest lambda among edges leaving the root.
+    /// In a root-only tree this can leave only the densest points in the
+    /// cluster, with the remaining points reported as noise.
+    #[serde(default)]
+    pub allow_single_cluster: bool,
 }
 
 impl<A> Default for HDbscan<A, Euclidean>
@@ -99,6 +109,7 @@ where
             min_cluster_size: 15,
             metric: Euclidean::default(),
             boruvka: true,
+            allow_single_cluster: false,
         }
     }
 }
@@ -184,7 +195,11 @@ where
         let labeled = label(&mst);
         let condensed = condense_mst(&labeled, self.min_cluster_size);
         let outlier_scores = glosh(&condensed, self.min_cluster_size);
-        let (clusters, noise) = find_clusters(&Array1::from_vec(condensed).view(), partial_labels);
+        let (clusters, noise) = find_clusters(
+            &Array1::from_vec(condensed).view(),
+            partial_labels,
+            self.allow_single_cluster,
+        );
         (clusters, noise, outlier_scores)
     }
 }
@@ -339,7 +354,9 @@ fn get_bcubed<A: FloatCore + FromPrimitive + AddAssign + Sub>(
 fn find_clusters<A: FloatCore + FromPrimitive + AddAssign + Sub>(
     condensed_tree: &ArrayView1<(usize, usize, A, usize)>,
     partial_labels: Option<&HashMap<usize, Vec<usize>>>,
+    allow_single_cluster: bool,
 ) -> (HashMap<usize, Vec<usize>>, Vec<usize>) {
+    let allow_single_cluster = allow_single_cluster && partial_labels.is_none();
     let mut stability = get_stability(condensed_tree);
     let mut bcubed = if let Some(partial_labels) = partial_labels {
         get_bcubed(condensed_tree, partial_labels)
@@ -349,7 +366,9 @@ fn find_clusters<A: FloatCore + FromPrimitive + AddAssign + Sub>(
 
     let mut nodes: Vec<_> = stability.keys().copied().collect();
     nodes.sort_unstable();
-    nodes.remove(0); // remove the root node
+    if !allow_single_cluster {
+        nodes.remove(0); // remove the root node
+    }
 
     let adj: HashMap<usize, Vec<usize>> =
         condensed_tree
@@ -393,6 +412,38 @@ fn find_clusters<A: FloatCore + FromPrimitive + AddAssign + Sub>(
         });
     }
 
+    // The root's id is the smallest parent in the condensed tree.
+    let num_events = condensed_tree
+        .iter()
+        .min_by_key(|v| v.0)
+        .expect("no minimum parent available")
+        .0;
+
+    // The top-down pass would assign all descendants to a selected root.
+    if allow_single_cluster && clusters[num_events] == Some(num_events) {
+        let max_root_lambda = condensed_tree
+            .iter()
+            .filter(|(parent, _, _, _)| *parent == num_events)
+            .map(|(_, _, lambda, _)| *lambda)
+            .fold(A::zero(), A::max);
+        let mut meets_root_threshold = vec![false; num_events];
+        for (_, child, lambda, _) in condensed_tree {
+            if *child < num_events && *lambda >= max_root_lambda {
+                meets_root_threshold[*child] = true;
+            }
+        }
+        let mut res_clusters: HashMap<_, Vec<_>> = HashMap::new();
+        let mut noise = Vec::new();
+        for (point, meets) in meets_root_threshold.iter().enumerate() {
+            if *meets {
+                res_clusters.entry(num_events).or_default().push(point);
+            } else {
+                noise.push(point);
+            }
+        }
+        return (res_clusters, noise);
+    }
+
     // now tow-down pass to assign the clusters
     for node in nodes {
         if let Some(cluster) = clusters[node] {
@@ -402,12 +453,6 @@ fn find_clusters<A: FloatCore + FromPrimitive + AddAssign + Sub>(
             }
         }
     }
-
-    let num_events = condensed_tree
-        .iter()
-        .min_by_key(|v| v.0)
-        .expect("no minimum parent available")
-        .0;
 
     let mut res_clusters: HashMap<_, Vec<_>> = HashMap::new();
     let mut noise = vec![];
@@ -502,6 +547,7 @@ fn max_lambdas<A: FloatCore>(
     deaths_arr
 }
 
+#[cfg(test)]
 mod test {
     #[test]
     fn hdbscan32() {
@@ -524,6 +570,7 @@ mod test {
             min_cluster_size: 2,
             metric: Euclidean::default(),
             boruvka: false,
+            allow_single_cluster: false,
         };
         let (clusters, noise, _) = hdbscan.fit(&data, None);
         assert_eq!(clusters.len(), 2);
@@ -554,6 +601,7 @@ mod test {
             min_cluster_size: 2,
             metric: Euclidean::default(),
             boruvka: false,
+            allow_single_cluster: false,
         };
         let (clusters, noise, _) = hdbscan.fit(&data, None);
         assert_eq!(clusters.len(), 2);
@@ -580,6 +628,7 @@ mod test {
                     min_cluster_size: 2,
                     metric: Euclidean::default(),
                     boruvka,
+                    allow_single_cluster: false,
                 };
                 let (clusters, noise, scores) = hdbscan.fit(&data, None);
                 let mut points: Vec<usize> = clusters.values().flatten().copied().collect();
@@ -609,6 +658,7 @@ mod test {
                             min_samples: 2,
                             min_cluster_size: 2,
                             boruvka,
+                            allow_single_cluster: false,
                             ..super::HDbscan::default()
                         };
                         hdbscan.fit(&data, None)
@@ -639,6 +689,7 @@ mod test {
                 min_cluster_size: 2,
                 metric: Euclidean::default(),
                 boruvka,
+                allow_single_cluster: false,
             };
             let (clusters, noise, scores) = hdbscan.fit(&data, None);
             let mut points: Vec<usize> = clusters.values().flatten().copied().collect();
@@ -676,6 +727,7 @@ mod test {
                     min_cluster_size: 2,
                     metric: Euclidean::default(),
                     boruvka,
+                    allow_single_cluster: false,
                 };
                 let (clusters, noise, scores) = hdbscan.fit(&data, None);
 
@@ -740,6 +792,7 @@ mod test {
             min_cluster_size: 5,
             metric: Euclidean::default(),
             boruvka: true,
+            allow_single_cluster: false,
         };
         let (_, _, outlier_scores) = hdbscan.fit(&data, None);
 
@@ -806,6 +859,7 @@ mod test {
             min_cluster_size: 4,
             metric: Euclidean::default(),
             boruvka: false,
+            allow_single_cluster: false,
             ..Default::default()
         };
 
@@ -927,5 +981,328 @@ mod test {
         assert!(bcubed_map[&8].abs() < f64::EPSILON);
         assert!((bcubed_map[&9] - 8. / 25.).abs() < f64::EPSILON);
         assert!((bcubed_map[&10] - 4. / 15.).abs() < f64::EPSILON);
+    }
+
+    fn hdbscan_f64(
+        boruvka: bool,
+        allow_single_cluster: bool,
+    ) -> super::HDbscan<f64, petal_neighbors::distance::Euclidean> {
+        use petal_neighbors::distance::Euclidean;
+
+        super::HDbscan {
+            alpha: 1.,
+            min_samples: 2,
+            min_cluster_size: 2,
+            metric: Euclidean::default(),
+            boruvka,
+            allow_single_cluster,
+        }
+    }
+
+    fn sorted_clusters(clusters: &std::collections::HashMap<usize, Vec<usize>>) -> Vec<Vec<usize>> {
+        let mut sorted: Vec<Vec<usize>> = clusters
+            .values()
+            .map(|points| {
+                let mut points = points.clone();
+                points.sort_unstable();
+                points
+            })
+            .collect();
+        sorted.sort_unstable();
+        sorted
+    }
+
+    fn assert_partition(
+        clusters: &std::collections::HashMap<usize, Vec<usize>>,
+        noise: &[usize],
+        n_rows: usize,
+    ) {
+        let mut points: Vec<usize> = clusters.values().flatten().copied().collect();
+        points.extend_from_slice(noise);
+        points.sort_unstable();
+        assert_eq!(points, (0..n_rows).collect::<Vec<_>>());
+        assert!(clusters.values().all(|points| !points.is_empty()));
+    }
+
+    #[test]
+    fn allow_single_cluster_defaults_to_false() {
+        use petal_neighbors::distance::Euclidean;
+
+        assert!(!super::HDbscan::<f64, Euclidean>::default().allow_single_cluster);
+        assert!(!super::HDbscan::<f32, Euclidean>::default().allow_single_cluster);
+    }
+
+    #[test]
+    fn allow_single_cluster_three_separated_groups() {
+        use ndarray::array;
+        use petal_neighbors::distance::Euclidean;
+
+        use crate::Fit;
+
+        let data = array![
+            [0., 0.],
+            [0.1, 0.],
+            [0., 0.1],
+            [0.1, 0.1],
+            [10., 10.],
+            [10.1, 10.],
+            [10., 10.1],
+            [10.1, 10.1],
+            [20., 0.],
+            [20.1, 0.],
+            [20., 0.1],
+            [20.1, 0.1],
+        ];
+        let expected = vec![vec![0, 1, 2, 3], vec![4, 5, 6, 7], vec![8, 9, 10, 11]];
+        for boruvka in [false, true] {
+            let mut omitted: super::HDbscan<f64, Euclidean> = super::HDbscan {
+                min_samples: 2,
+                min_cluster_size: 2,
+                boruvka,
+                ..super::HDbscan::default()
+            };
+            let (omitted_clusters, omitted_noise, omitted_scores) = omitted.fit(&data, None);
+
+            let mut explicit = hdbscan_f64(boruvka, false);
+            let (explicit_clusters, explicit_noise, explicit_scores) = explicit.fit(&data, None);
+            assert_eq!(explicit_clusters, omitted_clusters);
+            assert_eq!(explicit_noise, omitted_noise);
+            assert_eq!(explicit_scores, omitted_scores);
+
+            let mut enabled = hdbscan_f64(boruvka, true);
+            let (enabled_clusters, enabled_noise, enabled_scores) = enabled.fit(&data, None);
+            assert_eq!(enabled_clusters, omitted_clusters);
+            assert_eq!(enabled_noise, omitted_noise);
+            assert_eq!(enabled_scores, omitted_scores);
+
+            assert_eq!(sorted_clusters(&omitted_clusters), expected);
+            assert_eq!(omitted_noise, Vec::<usize>::new());
+            assert_partition(&omitted_clusters, &omitted_noise, data.nrows());
+            assert_eq!(omitted_scores.len(), data.nrows());
+            for &score in &omitted_scores {
+                assert!(score.is_finite() && (0.0..=1.0).contains(&score));
+            }
+        }
+    }
+
+    #[test]
+    fn allow_single_cluster_identical_points() {
+        use ndarray::array;
+
+        use crate::Fit;
+
+        let data = array![[0., 0.], [0., 0.], [0., 0.], [0., 0.]];
+        for boruvka in [false, true] {
+            let mut disabled = hdbscan_f64(boruvka, false);
+            let (clusters, noise, disabled_scores) = disabled.fit(&data, None);
+            assert!(clusters.is_empty());
+            assert_eq!(noise, [0, 1, 2, 3]);
+            assert_partition(&clusters, &noise, data.nrows());
+
+            let mut enabled = hdbscan_f64(boruvka, true);
+            let (clusters, noise, enabled_scores) = enabled.fit(&data, None);
+            assert_eq!(enabled_scores, disabled_scores);
+            assert_eq!(clusters.len(), 1);
+            assert_eq!(sorted_clusters(&clusters), vec![vec![0, 1, 2, 3]]);
+            assert_eq!(clusters.values().map(Vec::len).sum::<usize>(), 4);
+            assert_eq!(noise, Vec::<usize>::new());
+            assert_partition(&clusters, &noise, data.nrows());
+        }
+    }
+
+    #[test]
+    fn allow_single_cluster_single_tight_group() {
+        use ndarray::array;
+
+        use crate::Fit;
+
+        let data = array![[0., 0.], [0.1, 0.], [0., 0.1], [0.1, 0.1]];
+        for boruvka in [false, true] {
+            let mut disabled = hdbscan_f64(boruvka, false);
+            let (clusters, noise, disabled_scores) = disabled.fit(&data, None);
+            assert!(clusters.is_empty());
+            assert_eq!(noise, [0, 1, 2, 3]);
+
+            let mut enabled = hdbscan_f64(boruvka, true);
+            let (clusters, noise, enabled_scores) = enabled.fit(&data, None);
+            assert_eq!(enabled_scores, disabled_scores);
+            assert_eq!(clusters.len(), 1);
+            assert_eq!(sorted_clusters(&clusters), vec![vec![0, 1, 2, 3]]);
+            assert_eq!(noise, Vec::<usize>::new());
+            assert_partition(&clusters, &noise, data.nrows());
+        }
+    }
+
+    #[test]
+    fn allow_single_cluster_tight_group_and_distant_point() {
+        use ndarray::array;
+
+        use crate::Fit;
+
+        let data = array![[0., 0.], [0.1, 0.], [0., 0.1], [0.1, 0.1], [10., 10.]];
+        for boruvka in [false, true] {
+            let mut disabled = hdbscan_f64(boruvka, false);
+            let (clusters, noise, disabled_scores) = disabled.fit(&data, None);
+            assert!(clusters.is_empty());
+            assert_eq!(noise, [0, 1, 2, 3, 4]);
+
+            let mut enabled = hdbscan_f64(boruvka, true);
+            let (clusters, noise, enabled_scores) = enabled.fit(&data, None);
+            assert_eq!(enabled_scores, disabled_scores);
+            assert_eq!(clusters.len(), 1);
+            assert_eq!(sorted_clusters(&clusters), vec![vec![0, 1, 2, 3]]);
+            assert_eq!(clusters.values().map(Vec::len).sum::<usize>(), 4);
+            assert_eq!(noise, [4]);
+            assert_partition(&clusters, &noise, data.nrows());
+        }
+    }
+
+    #[test]
+    fn allow_single_cluster_partial_labels_preserve_bcubed() {
+        use std::collections::HashMap;
+
+        use ndarray::array;
+
+        use crate::Fit;
+
+        fn make(
+            allow_single_cluster: bool,
+        ) -> super::HDbscan<f64, petal_neighbors::distance::Euclidean> {
+            use petal_neighbors::distance::Euclidean;
+
+            super::HDbscan {
+                min_samples: 4,
+                min_cluster_size: 4,
+                metric: Euclidean::default(),
+                boruvka: false,
+                allow_single_cluster,
+                ..Default::default()
+            }
+        }
+
+        let data = array![
+            [1., 9.],
+            [2., 9.],
+            [1., 8.],
+            [2., 8.],
+            [3., 7.],
+            [5., 4.],
+            [6., 4.],
+            [5., 3.],
+            [6., 3.],
+            [8., 3.],
+            [9., 3.],
+            [8., 2.],
+            [9., 2.],
+            [8., 1.],
+            [9., 1.],
+            [7., 8.],
+        ];
+
+        let mut disabled = make(false);
+        let (clusters, noise, _) = disabled.fit(&data, None);
+        assert_eq!(clusters.len(), 2);
+        assert_eq!(
+            sorted_clusters(&clusters),
+            vec![vec![0, 1, 2, 3, 4], vec![5, 6, 7, 8, 9, 10, 11, 12, 13, 14],]
+        );
+        assert_eq!(noise, [15]);
+
+        let mut enabled = make(true);
+        let (clusters, noise, _) = enabled.fit(&data, None);
+        assert_eq!(clusters.len(), 1);
+        assert_eq!(
+            sorted_clusters(&clusters),
+            vec![vec![0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14],]
+        );
+        assert_eq!(noise, [15]);
+
+        // Even an empty label map uses BCubed selection.
+        let empty: HashMap<usize, Vec<usize>> = HashMap::new();
+        for allow_single_cluster in [false, true] {
+            let mut hdbscan = make(allow_single_cluster);
+            let (clusters, noise, _) = hdbscan.fit(&data, Some(&empty));
+            assert_eq!(clusters.len(), 2);
+            assert_eq!(
+                sorted_clusters(&clusters),
+                vec![vec![0, 1, 2, 3, 4], vec![5, 6, 7, 8, 9, 10, 11, 12, 13, 14],]
+            );
+            assert_eq!(noise, [15]);
+        }
+
+        let mut partial_labels: HashMap<usize, Vec<usize>> = HashMap::new();
+        partial_labels.insert(0, vec![0]);
+        partial_labels.insert(1, vec![3, 4]);
+        partial_labels.insert(2, vec![6]);
+        partial_labels.insert(3, vec![11]);
+        for allow_single_cluster in [false, true] {
+            let mut hdbscan = make(allow_single_cluster);
+            let (clusters, noise, _) = hdbscan.fit(&data, Some(&partial_labels));
+            assert_eq!(clusters.len(), 3);
+            assert_eq!(
+                sorted_clusters(&clusters),
+                vec![
+                    vec![0, 1, 2, 3, 4],
+                    vec![5, 6, 7, 8],
+                    vec![9, 10, 11, 12, 13, 14],
+                ]
+            );
+            assert_eq!(noise, [15]);
+            assert_partition(&clusters, &noise, data.nrows());
+        }
+    }
+
+    #[test]
+    fn find_clusters_root_only_unequal_lambdas() {
+        use ndarray::arr1;
+
+        let condensed = arr1(&[
+            (4, 0, 1.0, 1),
+            (4, 1, 2.0, 1),
+            (4, 2, 3.0, 1),
+            (4, 3, 0.5, 1),
+        ]);
+        let (clusters, noise) = super::find_clusters(&condensed.view(), None, false);
+        assert!(clusters.is_empty());
+        assert_eq!(noise, [0, 1, 2, 3]);
+
+        let (clusters, noise) = super::find_clusters(&condensed.view(), None, true);
+        assert_eq!(clusters.len(), 1);
+        assert_eq!(clusters[&4], [2]);
+        assert_eq!(clusters.values().map(Vec::len).sum::<usize>(), 1);
+        assert_eq!(noise, [0, 1, 3]);
+
+        let condensed = arr1(&[
+            (4, 0, 2.0, 1),
+            (4, 1, 2.0, 1),
+            (4, 2, 1.0, 1),
+            (4, 3, 2.0, 1),
+        ]);
+        let (clusters, noise) = super::find_clusters(&condensed.view(), None, true);
+        assert_eq!(clusters.len(), 1);
+        assert_eq!(clusters[&4], [0, 1, 3]);
+        assert_eq!(noise, [2]);
+    }
+
+    #[test]
+    fn find_clusters_root_with_cluster_child() {
+        use ndarray::arr1;
+
+        let condensed = arr1(&[
+            (4, 5, 1.0, 2),
+            (4, 2, 0.5, 1),
+            (4, 3, 2.0, 1),
+            (5, 0, 2.0, 1),
+            (5, 1, 2.0, 1),
+        ]);
+        let (clusters, noise) = super::find_clusters(&condensed.view(), None, false);
+        assert_eq!(clusters.len(), 1);
+        assert_eq!(clusters[&5], [0, 1]);
+        assert_eq!(noise, [2, 3]);
+
+        let (clusters, noise) = super::find_clusters(&condensed.view(), None, true);
+        assert_eq!(clusters.len(), 1);
+        assert_eq!(clusters[&4], [0, 1, 3]);
+        assert_eq!(noise, [2]);
     }
 }
