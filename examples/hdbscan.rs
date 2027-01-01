@@ -39,6 +39,7 @@ fn main() {
         min_cluster_size,
         metric: Euclidean::default(),
         boruvka: true,
+        allow_single_cluster: false,
     };
     let (clusters, noise, outlier_scores) = clustering.fit(&data.view(), None);
     println!("========= Report =========");
